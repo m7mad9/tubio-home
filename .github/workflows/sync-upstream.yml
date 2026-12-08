@@ -1,8 +1,12 @@
-# tubio-home: once a day, check abdoatsss/tubio (which follows SmartTube) for a new release. When there is one,
-# merge it into this fork (our small changes stay on top), tag it here, and start the signed Release build, which
-# publishes the APKs and tubio.json that the TVs' updater reads from this repository's latest release.
-# A merge that conflicts stops the run and opens an issue instead of publishing anything.
-name: Sync with Tubio
+# tubio-home daily update. Two sources:
+#  1. SmartTube's core (MediaServiceCore and SharedModules, yuliskov's own repositories): moved to their latest
+#     commit every day, so YouTube playback and sign-in fixes arrive straight from SmartTube. Kept only when
+#     Tubio's patches still apply; otherwise the core stays where it was and an issue says so.
+#  2. Tubio's screens and music (abdoatsss/tubio): its latest release is merged in when there is a new one.
+# When either changed anything, a tag v<tubio version>-h<n> is pushed (the Release build turns it into
+# versionCode = Tubio's x 100 + n, so the TVs see an update) and the signed Release build publishes the APKs and tubio.json that the TVs'
+# updater reads from this repository's latest release.
+name: Sync with SmartTube and Tubio
 
 on:
   schedule:
@@ -21,45 +25,78 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          submodules: recursive
 
-      - name: Find Tubio's latest release
-        id: up
+      - name: Set up git
+        run: |
+          git config user.name "tubio-home sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge Tubio's latest release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           UP_TAG=$(gh release view --repo abdoatsss/tubio --json tagName --jq .tagName)
-          OUR_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || echo none)
-          echo "Tubio: $UP_TAG, ours: $OUR_TAG"
-          echo "tag=$UP_TAG" >> "$GITHUB_OUTPUT"
-          if [ "$UP_TAG" = "$OUR_TAG" ]; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
-
-      - name: Merge Tubio's release into this fork
-        if: steps.up.outputs.new == 'true'
-        env:
-          TAG: ${{ steps.up.outputs.tag }}
-        run: |
-          git config user.name "tubio-home sync"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "UP_TAG=$UP_TAG" >> "$GITHUB_ENV"
           git remote add upstream https://github.com/abdoatsss/tubio.git
-          git fetch upstream "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
-          git merge --no-edit "upstream-$TAG" -m "Merge Tubio $TAG"
+          git fetch upstream "refs/tags/$UP_TAG:refs/tags/upstream-$UP_TAG" --no-tags
+          if ! git merge --no-edit "upstream-$UP_TAG" -m "Merge Tubio $UP_TAG"; then
+            git merge --abort
+            echo "TUBIO_CONFLICT=1" >> "$GITHUB_ENV"
+            echo "::warning::Tubio $UP_TAG conflicts with our changes; keeping the previous Tubio code."
+          fi
+          git submodule update --init --recursive
+
+      - name: Move SmartTube's core to its latest version
+        run: |
+          OLD_MSC=$(git -C MediaServiceCore rev-parse HEAD); OLD_SM=$(git -C SharedModules rev-parse HEAD)
+          git submodule update --remote MediaServiceCore SharedModules
+          git -C MediaServiceCore submodule update --init --recursive
+          if git -C MediaServiceCore apply --check ../patches/MediaServiceCore.patch \
+             && git -C SharedModules apply --check ../patches/SharedModules.patch; then
+            git add MediaServiceCore SharedModules
+          else
+            echo "::warning::Tubio's patches no longer apply to SmartTube's newest core; keeping the previous core."
+            git -C MediaServiceCore checkout -q "$OLD_MSC"; git -C SharedModules checkout -q "$OLD_SM"
+            echo "CORE_STUCK=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Decide whether there is something new
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LAST=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          git add -A
+          if [ -n "$LAST" ] && git diff --quiet --cached "$LAST" -- . ':(exclude).github'; then
+            echo "new=false" >> "$GITHUB_OUTPUT"; echo "Nothing new since $LAST."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag and push
+        if: steps.check.outputs.new == 'true'
+        run: |
+          NAME=$(sed -n 's/.*versionName "\([^"]*\)".*/\1/p' smarttubetv/build.gradle | head -1)
+          LASTN=$(git tag -l "v$NAME-h*" | sed 's/.*-h//' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+          N=$(( ${LASTN:-0} + 1 ))
+          TAG="v$NAME-h$N"; echo "TAG=$TAG" >> "$GITHUB_ENV"
+          git diff --cached --quiet || git commit -m "tubio-home: SmartTube core update (Tubio $UP_TAG)"
           git push origin HEAD:master
-          git tag -a "$TAG" -m "Tubio $TAG (tubio-home build)"
+          git tag -a "$TAG" -m "tubio-home $TAG"$'\n'"- SmartTube core: latest"$'\n'"- Tubio: $UP_TAG"
           git push origin "$TAG"
 
       - name: Start the signed release build
-        if: steps.up.outputs.new == 'true'
+        if: steps.check.outputs.new == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.up.outputs.tag }}
         run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" -f tag="$TAG"
 
-      - name: Report a failed merge
-        if: failure()
+      - name: Report what needs a hand
+        if: always() && (env.TUBIO_CONFLICT == '1' || env.CORE_STUCK == '1' || failure())
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.up.outputs.tag }}
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" \
-            --title "Sync with Tubio $TAG needs a hand" \
-            --body "The daily sync could not merge Tubio $TAG into this fork (usually a conflict with our changes). Nothing was published; the TVs keep the current version."
+            --title "Daily sync needs a hand ($(date -u +%F))" \
+            --body "Tubio conflict: ${TUBIO_CONFLICT:-0}. SmartTube core stuck: ${CORE_STUCK:-0}. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. The TVs keep the last good version."

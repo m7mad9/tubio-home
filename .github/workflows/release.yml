@@ -49,6 +49,23 @@ jobs:
           fi
           echo "$TUBIO_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/tubio-release.jks"
 
+      - name: Version from the tag (tubio-home)
+        if: env.SKIP_RELEASE != 'true'
+        run: |
+          # Tags v<version>-h<n>: versionCode = Tubio's x 100 + n and versionName <version>-h<n>, so each home
+          # build is newer than the last for the TVs' updater. Only the working copy changes, never the branch.
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]; m = re.match(r"v(.+)-h(\d+)$", tag)
+          if m:
+              p = "smarttubetv/build.gradle"; s = open(p).read()
+              code = int(re.search(r"versionCode\s+(\d+)", s).group(1))
+              s = re.sub(r"versionCode\s+\d+", "versionCode %d" % (code * 100 + int(m.group(2))), s, count=1)
+              s = re.sub(r'versionName\s+"[^"]+"', 'versionName "%s-h%s"' % (m.group(1), m.group(2)), s, count=1)
+              open(p, "w").write(s)
+              print("versionCode", code * 100 + int(m.group(2)))
+          PY
+
       - name: Build signed release APKs
         if: env.SKIP_RELEASE != 'true'
         env:
