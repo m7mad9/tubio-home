@@ -117,6 +117,9 @@ private data class UptimeResponse(
 
 
 object TidalService {
+    /** tubio-home: lossless TIDAL via unofficial public proxies is switched off; playback falls back to YouTube. */
+    private const val DISABLED_IN_THIS_BUILD = true
+
 
     private const val TAG = "TidalService"
 
@@ -204,6 +207,7 @@ object TidalService {
      */
     suspend fun search(query: String, customBaseUrl: String? = null): List<TidalTrack> {
         if (query.isBlank()) return emptyList()
+        if (DISABLED_IN_THIS_BUILD) return emptyList()   // tubio-home: no unofficial TIDAL proxies
         for (base in orderedInstances(customBaseUrl)) {
             val hits = runCatching {
                 val resp = client.get("$base/search/") {
@@ -239,6 +243,7 @@ object TidalService {
         quality: String,
         customBaseUrl: String? = null,
     ): String? {
+        if (DISABLED_IN_THIS_BUILD) return null   // tubio-home: YouTube audio only
         for (base in orderedInstances(customBaseUrl)) {
             val url = runCatching {
                 val resp = client.get("$base/track/") {

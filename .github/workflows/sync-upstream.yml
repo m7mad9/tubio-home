@@ -1,0 +1,65 @@
+# tubio-home: once a day, check abdoatsss/tubio (which follows SmartTube) for a new release. When there is one,
+# merge it into this fork (our small changes stay on top), tag it here, and start the signed Release build, which
+# publishes the APKs and tubio.json that the TVs' updater reads from this repository's latest release.
+# A merge that conflicts stops the run and opens an issue instead of publishing anything.
+name: Sync with Tubio
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # daily, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Find Tubio's latest release
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UP_TAG=$(gh release view --repo abdoatsss/tubio --json tagName --jq .tagName)
+          OUR_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || echo none)
+          echo "Tubio: $UP_TAG, ours: $OUR_TAG"
+          echo "tag=$UP_TAG" >> "$GITHUB_OUTPUT"
+          if [ "$UP_TAG" = "$OUR_TAG" ]; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Merge Tubio's release into this fork
+        if: steps.up.outputs.new == 'true'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          git config user.name "tubio-home sync"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/abdoatsss/tubio.git
+          git fetch upstream "refs/tags/$TAG:refs/tags/upstream-$TAG" --no-tags
+          git merge --no-edit "upstream-$TAG" -m "Merge Tubio $TAG"
+          git push origin HEAD:master
+          git tag -a "$TAG" -m "Tubio $TAG (tubio-home build)"
+          git push origin "$TAG"
+
+      - name: Start the signed release build
+        if: steps.up.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.up.outputs.tag }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" -f tag="$TAG"
+
+      - name: Report a failed merge
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Sync with Tubio $TAG needs a hand" \
+            --body "The daily sync could not merge Tubio $TAG into this fork (usually a conflict with our changes). Nothing was published; the TVs keep the current version."
